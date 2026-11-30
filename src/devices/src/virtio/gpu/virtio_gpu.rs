@@ -310,8 +310,20 @@ impl VirtioGpu {
         let use_gles = virgl_flags & VIRGLRENDERER_USE_GLES != 0;
         let use_render_server = virgl_flags & VIRGLRENDERER_RENDER_SERVER != 0;
 
+        // NO_VIRGL means a pure 2D dumb-buffer scanout: the default component
+        // must be Rutabaga2D (its create_3d allocates host_mem and its
+        // transfer_write/read copy guest<->host_mem). RutabagaBuilder only keeps
+        // Rutabaga2D when capset_mask == 0; a non-zero mask (the always-on
+        // CROSS_DOMAIN capset) makes build() select CrossDomain, which has no
+        // 2D transfer path and leaves the scanout black.
+        let (capset_mask, default_component) = if virgl_flags & VIRGLRENDERER_NO_VIRGL != 0 {
+            (0u64, rutabaga_gfx::RutabagaComponentType::Rutabaga2D)
+        } else {
+            (capset_mask, rutabaga_gfx::RutabagaComponentType::VirglRenderer)
+        };
+
         let mut builder = RutabagaBuilder::new(capset_mask, fence)
-            .set_default_component(rutabaga_gfx::RutabagaComponentType::VirglRenderer)
+            .set_default_component(default_component)
             .set_use_egl(use_egl)
             .set_use_gles(use_gles)
             .set_rutabaga_paths(Some(rutabaga_paths))
