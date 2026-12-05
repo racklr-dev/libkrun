@@ -155,6 +155,12 @@ typedef void (*krun_str_free_fn)(KrunStr s);
 void krun_free_object_array(KrunObjectArray a);
 typedef void (*krun_free_object_array_fn)(KrunObjectArray a);
 
+/* Fixed-layout value structs */
+typedef struct {
+    uint16_t cols;
+    uint16_t rows;
+} KrunTermSize;
+
 
 /* KernelFormat ------------------------------------------------------ */
 
@@ -176,6 +182,16 @@ typedef void (*krun_free_object_array_fn)(KrunObjectArray a);
 #define KRUN_SYNC_MODE_NONE 0
 #define KRUN_SYNC_MODE_RELAXED 1
 #define KRUN_SYNC_MODE_FULL 2
+#if (defined(__linux__) && !defined(__ANDROID__))
+
+/* CrossDomainChannel ------------------------------------------------ */
+
+#define KRUN_CROSS_DOMAIN_CHANNEL_WAYLAND 1
+#define KRUN_CROSS_DOMAIN_CHANNEL_PIPE_WIRE 16
+#define KRUN_CROSS_DOMAIN_CHANNEL_X11 17
+#define KRUN_CROSS_DOMAIN_CHANNEL_DBUS_SESSION 18
+#define KRUN_CROSS_DOMAIN_CHANNEL_DBUS_SYSTEM 19
+#endif
 
 /* FreePageReportingMode --------------------------------------------- */
 
@@ -221,18 +237,23 @@ typedef void (*krun_free_object_array_fn)(KrunObjectArray a);
 
 #define KRUN_TSI_FLAGS_HIJACK_INET 1
 #define KRUN_TSI_FLAGS_HIJACK_UNIX 2
-
-/* VirglRendererFlags ------------------------------------------------ */
-
-#define KRUN_VIRGL_RENDERER_FLAGS_USE_EGL 1
-#define KRUN_VIRGL_RENDERER_FLAGS_THREAD_SYNC 2
-#define KRUN_VIRGL_RENDERER_FLAGS_VENUS 64
-#define KRUN_VIRGL_RENDERER_FLAGS_USE_ASYNC_FENCE_CB 256
-#define KRUN_VIRGL_RENDERER_FLAGS_RENDER_SERVER 512
+#define KRUN_TSI_FLAGS_FAIL_ON_TCP_PUBLICATION_ERROR 4
 
 /* NetFlags ---------------------------------------------------------- */
 
 #define KRUN_NET_FLAGS_VFKIT 1
+#define KRUN_NET_FLAGS_VNET_HDR 2
+
+/* GpuCapset --------------------------------------------------------- */
+
+#define KRUN_GPU_CAPSET_LEGACY_VIRGL 2
+#define KRUN_GPU_CAPSET_VIRGL2 4
+#define KRUN_GPU_CAPSET_VIRGL 6
+#define KRUN_GPU_CAPSET_GFXSTREAM_VULKAN 8
+#define KRUN_GPU_CAPSET_VENUS 16
+#define KRUN_GPU_CAPSET_CROSS_DOMAIN 32
+#define KRUN_GPU_CAPSET_DRM 64
+#define KRUN_GPU_CAPSET_GFXSTREAM_GLES 256
 
 /* VmmError ---------------------------------------------------------- */
 
@@ -313,7 +334,7 @@ typedef void (*krun_fs_device_set_dax_window_size_fn)(KrunFsDevice handle, uint6
  * `LinuxSimplifiedFixedOwner` also disables xattrs and idmaps, but keeps attribute
  * caching, and needs an owner from [`set_fixed_owner`](Self::set_fixed_owner).
  * Selecting `LinuxSimplified` on a Linux host, or `LinuxSimplifiedFixedOwner` on a host
- * other than macOS, returns `InvalidParam` without changing the device configuration.
+ * other than macOS or Linux, returns `InvalidParam` without changing the device configuration.
  * Selecting the semantics again clears the fixed owner.
  * A NullFs device has no host permission semantics and returns `InvalidParam`.
  */
@@ -394,12 +415,17 @@ typedef KrunResult (*krun_console_builder_add_tty_port_fn)(KrunConsoleBuilder ha
 #endif
 #if (defined(__unix__) || defined(__APPLE__))
 /**
- * Add a port with separate borrowed input and output fds (no terminal
- * properties). The caller retains responsibility for the descriptors.
- * Pass `None` to disable that direction.
+ * Add a port with separate input/output fds; pass `None` to disable a direction.
+ * With `term_size`, the guest sees the port as a console (`/dev/hvcN`) with that fixed
+ * size; the guest numbers hvc devices by port add order.
+ * `name` is still reported to the guest, but a Linux guest does not link it to the hvc
+ * device and refuses to open `/dev/virtio-ports/<name>` for consoles. Without
+ * `term_size`, the port is a data port (`/dev/vportNpM`).
+ *
+ * The descriptors are borrowed and must remain open and valid until the VMM exits.
  */
-KrunResult krun_console_builder_add_inout_port(KrunConsoleBuilder handle, KrunStr name, int input_fd, int output_fd, uint32_t* result, KrunError* err_out);
-typedef KrunResult (*krun_console_builder_add_inout_port_fn)(KrunConsoleBuilder handle, KrunStr name, int input_fd, int output_fd, uint32_t* result, KrunError* err_out);
+KrunResult krun_console_builder_add_inout_port(KrunConsoleBuilder handle, KrunStr name, int input_fd, int output_fd, const KrunTermSize* term_size, uint32_t* result, KrunError* err_out);
+typedef KrunResult (*krun_console_builder_add_inout_port_fn)(KrunConsoleBuilder handle, KrunStr name, int input_fd, int output_fd, const KrunTermSize* term_size, uint32_t* result, KrunError* err_out);
 #endif
 /** Build the console device. At least one port must have been added. */
 KrunConsoleDevice krun_console_builder_build(KrunConsoleBuilder handle, KrunError* err_out);
@@ -428,8 +454,18 @@ KrunResult krun_console_builder_add_tty_port(KrunConsoleBuilder handle, KrunStr 
 typedef KrunResult (*krun_console_builder_add_tty_port_fn)(KrunConsoleBuilder handle, KrunStr name, void * tty_fd, uint32_t* result, KrunError* err_out);
 #endif
 #if defined(_WIN32)
-KrunResult krun_console_builder_add_inout_port(KrunConsoleBuilder handle, KrunStr name, void * input_fd, void * output_fd, uint32_t* result, KrunError* err_out);
-typedef KrunResult (*krun_console_builder_add_inout_port_fn)(KrunConsoleBuilder handle, KrunStr name, void * input_fd, void * output_fd, uint32_t* result, KrunError* err_out);
+/**
+ * Add a port with separate input/output fds; pass `None` to disable a direction.
+ * With `term_size`, the guest sees the port as a console (`/dev/hvcN`) with that fixed
+ * size; the guest numbers hvc devices by port add order.
+ * `name` is still reported to the guest, but a Linux guest does not link it to the hvc
+ * device and refuses to open `/dev/virtio-ports/<name>` for consoles. Without
+ * `term_size`, the port is a data port (`/dev/vportNpM`).
+ *
+ * The descriptors are borrowed and must remain open and valid until the VMM exits.
+ */
+KrunResult krun_console_builder_add_inout_port(KrunConsoleBuilder handle, KrunStr name, void * input_fd, void * output_fd, const KrunTermSize* term_size, uint32_t* result, KrunError* err_out);
+typedef KrunResult (*krun_console_builder_add_inout_port_fn)(KrunConsoleBuilder handle, KrunStr name, void * input_fd, void * output_fd, const KrunTermSize* term_size, uint32_t* result, KrunError* err_out);
 #endif
 #if defined(_WIN32)
 KrunResult krun_console_builder_add_default_console(KrunConsoleBuilder handle, void * stdin, void * stdout, void * stderr, KrunError* err_out);
@@ -712,6 +748,9 @@ typedef void (*krun_rtc_device_destroy_fn)(KrunRtcDevice handle);
  * Create a new vsock device.
  *
  * `tsi_features` is a bitmask of TSI flags ([`TsiFlags::empty`] to disable).
+ * On macOS, requesting [`TsiFlags::HIJACK_UNIX`] returns
+ * [`VmmError::FeatureDisabled`]. Use [`TsiFlags::HIJACK_INET`] alone to
+ * preserve native guest UNIX sockets while enabling Internet networking.
  */
 KrunVsockDevice krun_vsock_device_new(uint64_t cid, uint32_t tsi_features, KrunError* err_out);
 typedef KrunVsockDevice (*krun_vsock_device_new_fn)(uint64_t cid, uint32_t tsi_features, KrunError* err_out);
@@ -721,6 +760,30 @@ typedef KrunResult (*krun_vsock_device_add_port_forward_fn)(KrunVsockDevice hand
 /** Add a Unix socket port mapping. */
 void krun_vsock_device_add_unix_port(KrunVsockDevice handle, uint32_t port, KrunStr path, bool listen);
 typedef void (*krun_vsock_device_add_unix_port_fn)(KrunVsockDevice handle, uint32_t port, KrunStr path, bool listen);
+/**
+ * Cap the number of simultaneously live vsock proxies.
+ *
+ * Every proxy holds a host file descriptor, so an uncooperative guest
+ * can otherwise exhaust the descriptors of the whole VMM process.
+ * The limit bounds the proxies the guest creates or requests: when the
+ * cap is reached, guest socket creation fails with `EMFILE`.
+ * Connections accepted from host peers on guest-published listeners
+ * are admitted regardless, as the guest cannot control their number.
+ * A limit of zero, the default, leaves the count unbounded.
+ */
+void krun_vsock_device_set_proxy_limit(KrunVsockDevice handle, uint32_t limit);
+typedef void (*krun_vsock_device_set_proxy_limit_fn)(KrunVsockDevice handle, uint32_t limit);
+/**
+ * Cap the aggregate bytes stream connections may buffer towards slow
+ * host peers, bounding guest-driven memory growth in the VMM.
+ *
+ * Each connection may legitimately queue up to its credit window, so
+ * the cap only bites when many connections are fully backlogged at
+ * once; a connection refused here is reset, like one overflowing its
+ * own queue. A budget of zero, the default, leaves it unbounded.
+ */
+void krun_vsock_device_set_send_queue_budget(KrunVsockDevice handle, uint64_t budget);
+typedef void (*krun_vsock_device_set_send_queue_budget_fn)(KrunVsockDevice handle, uint64_t budget);
 void krun_vsock_device_destroy(KrunVsockDevice handle);
 typedef void (*krun_vsock_device_destroy_fn)(KrunVsockDevice handle);
 
@@ -770,7 +833,11 @@ typedef void (*krun_block_device_destroy_fn)(KrunBlockDevice handle);
 
 /* NetDevice --------------------------------------------------------- */
 
-/** Create a net device backed by a Unix datagram socket path. */
+/**
+ * Create a net device backed by a Unix datagram socket path.
+ *
+ * Fails with `InvalidParam` if `flags` combines `VNET_HDR` and `VFKIT`.
+ */
 KrunNetDevice krun_net_device_new_unixgram_path(KrunStr id, KrunStr path, KrunBytes mac, uint32_t features, uint32_t flags, KrunError* err_out);
 typedef KrunNetDevice (*krun_net_device_new_unixgram_path_fn)(KrunStr id, KrunStr path, KrunBytes mac, uint32_t features, uint32_t flags, KrunError* err_out);
 #if (defined(__unix__) || defined(__APPLE__))
@@ -778,11 +845,20 @@ typedef KrunNetDevice (*krun_net_device_new_unixgram_path_fn)(KrunStr id, KrunSt
  * Create a net device backed by a Unix datagram socket fd.
  *
  * Takes ownership of `fd`; the caller must not close it after this call.
+ *
+ * libkrun doesn't change the socket buffer sizes of `fd`. On macOS the
+ * send buffer of a datagram socket limits the largest datagram, so the
+ * caller must size both ends for the largest frame: 65550 bytes by default,
+ * 65562 bytes with `VNET_HDR`, which keeps the 12-byte header in front.
  */
 KrunNetDevice krun_net_device_new_unixgram_fd(KrunStr id, int fd, KrunBytes mac, uint32_t features, uint32_t flags, KrunError* err_out);
 typedef KrunNetDevice (*krun_net_device_new_unixgram_fd_fn)(KrunStr id, int fd, KrunBytes mac, uint32_t features, uint32_t flags, KrunError* err_out);
 #endif
-/** Create a net device backed by a Unix stream socket path. */
+/**
+ * Create a net device backed by a Unix stream socket path.
+ *
+ * Fails with `InvalidParam` if `flags` contains `VNET_HDR`.
+ */
 KrunNetDevice krun_net_device_new_unixstream_path(KrunStr id, KrunStr path, KrunBytes mac, uint32_t features, uint32_t flags, KrunError* err_out);
 typedef KrunNetDevice (*krun_net_device_new_unixstream_path_fn)(KrunStr id, KrunStr path, KrunBytes mac, uint32_t features, uint32_t flags, KrunError* err_out);
 #if (defined(__unix__) || defined(__APPLE__))
@@ -790,6 +866,8 @@ typedef KrunNetDevice (*krun_net_device_new_unixstream_path_fn)(KrunStr id, Krun
  * Create a net device backed by a Unix stream socket fd.
  *
  * Takes ownership of `fd`; the caller must not close it after this call.
+ *
+ * Fails with `InvalidParam` if `flags` contains `VNET_HDR`.
  */
 KrunNetDevice krun_net_device_new_unixstream_fd(KrunStr id, int fd, KrunBytes mac, uint32_t features, uint32_t flags, KrunError* err_out);
 typedef KrunNetDevice (*krun_net_device_new_unixstream_fd_fn)(KrunStr id, int fd, KrunBytes mac, uint32_t features, uint32_t flags, KrunError* err_out);
@@ -811,6 +889,14 @@ void krun_display_info_builder_physical_size(KrunDisplayInfoBuilder* handle, uin
 typedef void (*krun_display_info_builder_physical_size_fn)(KrunDisplayInfoBuilder* handle, uint16_t width_mm, uint16_t height_mm);
 void krun_display_info_builder_refresh_rate(KrunDisplayInfoBuilder* handle, uint32_t rate);
 typedef void (*krun_display_info_builder_refresh_rate_fn)(KrunDisplayInfoBuilder* handle, uint32_t rate);
+/**
+ * Set the PNP manufacturer ID and product name of the generated EDID.
+ *
+ * `manufacturer` must be exactly 3 ASCII uppercase letters and
+ * `display_name` at most 13 bytes, matching the EDID descriptor limits.
+ */
+KrunResult krun_display_info_builder_edid_name(KrunDisplayInfoBuilder* handle, KrunStr manufacturer, KrunStr display_name, KrunError* err_out);
+typedef KrunResult (*krun_display_info_builder_edid_name_fn)(KrunDisplayInfoBuilder* handle, KrunStr manufacturer, KrunStr display_name, KrunError* err_out);
 void krun_display_info_builder_destroy(KrunDisplayInfoBuilder handle);
 typedef void (*krun_display_info_builder_destroy_fn)(KrunDisplayInfoBuilder handle);
 #if (defined(__linux__) && !defined(__ANDROID__))
@@ -851,6 +937,15 @@ typedef void (*krun_vhost_user_device_destroy_fn)(KrunVhostUserDevice handle);
  */
 KrunDisplayBackend krun_display_backend_new(const void* vtable, size_t vtable_size, KrunError* err_out);
 typedef KrunDisplayBackend (*krun_display_backend_new_fn)(const void* vtable, size_t vtable_size, KrunError* err_out);
+/**
+ * Create a display backend without a display, for headless GPU
+ * acceleration.
+ *
+ * No scanouts can be configured: every scanout operation is rejected, so
+ * the GPU is only usable for off-screen rendering.
+ */
+KrunDisplayBackend krun_display_backend_new_noop();
+typedef KrunDisplayBackend (*krun_display_backend_new_noop_fn)();
 void krun_display_backend_add_display(KrunDisplayBackend handle, KrunDisplayInfoBuilder display);
 typedef void (*krun_display_backend_add_display_fn)(KrunDisplayBackend handle, KrunDisplayInfoBuilder display);
 void krun_display_backend_destroy(KrunDisplayBackend handle);
@@ -858,10 +953,68 @@ typedef void (*krun_display_backend_destroy_fn)(KrunDisplayBackend handle);
 
 /* GpuDevice --------------------------------------------------------- */
 
-KrunGpuDevice krun_gpu_device_new(uint32_t virgl_flags, KrunDisplayBackend backend);
-typedef KrunGpuDevice (*krun_gpu_device_new_fn)(uint32_t virgl_flags, KrunDisplayBackend backend);
+/**
+ * Create a GPU device with the requested guest capsets and a no-op display backend.
+ *
+ * An empty mask selects Rutabaga's CPU-backed 2D backend.
+ * `CROSS_DOMAIN` can be used alone or with either renderer.
+ * Unknown bits or capsets from both renderers return `InvalidParam`.
+ * Virglrenderer capsets require `gpu-virglrenderer`. Gfxstream capsets require
+ * `gpu-gfxstream`. Requesting a renderer missing from the build returns `FeatureDisabled`.
+ */
+KrunGpuDevice krun_gpu_device_new(uint64_t capsets, KrunError* err_out);
+typedef KrunGpuDevice (*krun_gpu_device_new_fn)(uint64_t capsets, KrunError* err_out);
+/** Replace the display backend and its scanouts. */
+void krun_gpu_device_set_display_backend(KrunGpuDevice handle, KrunDisplayBackend backend);
+typedef void (*krun_gpu_device_set_display_backend_fn)(KrunGpuDevice handle, KrunDisplayBackend backend);
+/** Use EGL for the host renderer. Defaults to off. */
+void krun_gpu_device_use_egl(KrunGpuDevice* handle, bool enable);
+typedef void (*krun_gpu_device_use_egl_fn)(KrunGpuDevice* handle, bool enable);
+/**
+ * Use GLES for virglrenderer's host context.
+ * For gfxstream, the GLES capset controls GLES support.
+ */
+void krun_gpu_device_use_gles(KrunGpuDevice* handle, bool enable);
+typedef void (*krun_gpu_device_use_gles_fn)(KrunGpuDevice* handle, bool enable);
+void krun_gpu_device_use_surfaceless(KrunGpuDevice* handle, bool enable);
+typedef void (*krun_gpu_device_use_surfaceless_fn)(KrunGpuDevice* handle, bool enable);
+/** Use the virglrenderer render server. Venus always enables it. */
+void krun_gpu_device_render_server(KrunGpuDevice* handle, bool enable);
+typedef void (*krun_gpu_device_render_server_fn)(KrunGpuDevice* handle, bool enable);
+#if !(defined(_WIN32))
+/**
+ * Take ownership of a virglrenderer server descriptor and enable the server.
+ * Pass `None` to clear the descriptor.
+ */
+void krun_gpu_device_set_render_server_fd(KrunGpuDevice handle, int fd);
+typedef void (*krun_gpu_device_set_render_server_fd_fn)(KrunGpuDevice handle, int fd);
+#endif
 void krun_gpu_device_shm_size(KrunGpuDevice* handle, size_t size);
 typedef void (*krun_gpu_device_shm_size_fn)(KrunGpuDevice* handle, size_t size);
+#if (defined(__linux__) && !defined(__ANDROID__))
+/**
+ * Set or clear one host socket path. Setting a path requires `CROSS_DOMAIN`.
+ * Pass `None` (`KRUN_STR(NULL)` in C) to clear the path.
+ */
+KrunResult krun_gpu_device_set_cross_domain_channel_path(KrunGpuDevice handle, uint32_t channel, KrunStr path, KrunError* err_out);
+typedef KrunResult (*krun_gpu_device_set_cross_domain_channel_path_fn)(KrunGpuDevice handle, uint32_t channel, KrunStr path, KrunError* err_out);
+#endif
+#if (defined(__linux__) && !defined(__ANDROID__))
+/**
+ * Discover one Wayland, X11, or PipeWire socket from the host environment.
+ * Setting a path requires `CROSS_DOMAIN`.
+ */
+KrunResult krun_gpu_device_set_cross_domain_channel_from_env(KrunGpuDevice handle, uint32_t channel, KrunError* err_out);
+typedef KrunResult (*krun_gpu_device_set_cross_domain_channel_from_env_fn)(KrunGpuDevice handle, uint32_t channel, KrunError* err_out);
+#endif
+#if (defined(__linux__) && !defined(__ANDROID__))
+/**
+ * Set or clear the DRM render node for virglrenderer EGL.
+ * Setting a path requires a capset mask without `CROSS_DOMAIN`.
+ */
+KrunResult krun_gpu_device_set_drm_render_node(KrunGpuDevice handle, KrunStr path, KrunError* err_out);
+typedef KrunResult (*krun_gpu_device_set_drm_render_node_fn)(KrunGpuDevice handle, KrunStr path, KrunError* err_out);
+#endif
 void krun_gpu_device_destroy(KrunGpuDevice handle);
 typedef void (*krun_gpu_device_destroy_fn)(KrunGpuDevice handle);
 
