@@ -2251,7 +2251,12 @@ impl<'a> AttachDevice<'a> for InputDevice<'a> {
         let input = Input::new(config_backend, events_backend)
             .map_err(|e| VmmError::Internal(format!("input: {e:?}")))?;
         let inner = Arc::new(Mutex::new(input));
-        let id = inner.lock().unwrap().id().to_string();
+        // Each virtio-input device must register under a unique id: the MMIO
+        // device manager keys its cmdline map by (type, id), and Input::id()
+        // is the constant "virtio_input" for every instance, so a second input
+        // device would silently overwrite the first and never reach the guest
+        // cmdline. Append the manager slot index, exactly as virtiofs/hvc do.
+        let id = format!("virtio_input{}", ctx.device_index());
         ctx.register(&id, inner)
     }
 }
