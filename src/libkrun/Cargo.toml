@@ -15,6 +15,8 @@ tdx = ["blk", "tee", "kbs-types", "serde", "serde_json", "dep:tdx", "devices/tdx
 net = ["devices/net"]
 blk = ["devices/blk"]
 gpu = ["devices/gpu", "krun_display"]
+gpu-virglrenderer = ["gpu", "devices/gpu-virglrenderer"]
+gpu-gfxstream = ["gpu", "devices/gpu-gfxstream"]
 input = ["krun_input", "devices/input"]
 virgl_resource_map2 = ["devices/virgl_resource_map2"]
 aws-nitro = ["devices/aws-nitro", "dep:aws-nitro", "aws-nitro/aws-nitro", "dep:nitro-enclaves"]
@@ -56,7 +58,7 @@ utils = { package = "krun-utils", version = "=0.1.0-2.0.0-dev", path = "../utils
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 bzip2 = "0.5"
 cpuid = { package = "krun-cpuid", version = "=0.1.0-2.0.0-dev", path = "../cpuid" }
-zstd = "0.14.3"
+zstd = "0.14.5"
 
 [target.'cfg(unix)'.dependencies]
 linux-loader = { version = "0.14.0", features = ["bzimage", "elf", "pe"] }

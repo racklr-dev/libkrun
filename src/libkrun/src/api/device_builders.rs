@@ -5,7 +5,7 @@ use std::io::IsTerminal;
 use std::marker::PhantomData;
 #[cfg(feature = "blk")]
 use std::num::NonZeroUsize;
-#[cfg(all(feature = "net", not(target_os = "windows")))]
+#[cfg(all(any(feature = "net", feature = "gpu"), not(target_os = "windows")))]
 use std::os::fd::OwnedFd;
 #[cfg(target_os = "linux")]
 use std::os::fd::RawFd;
@@ -26,10 +26,11 @@ use crate::vmm::Vmm;
 ))]
 use crate::vmm::builder::attach_pci_device;
 use crate::vmm::builder::{attach_mmio_device, setup_terminal_raw_mode};
-use crate::vmm::device_manager::shm::ShmManager;
 #[cfg(any(feature = "gpu", feature = "vhost-user"))]
 use devices::display::{DisplayInfo, DisplayInfoEdid, PhysicalSize};
 use devices::legacy::IrqChip;
+#[cfg(all(feature = "gpu", target_os = "linux"))]
+use devices::virtio::CrossDomainChannel;
 #[cfg(not(feature = "tee"))]
 use devices::virtio::balloon::FreePageReportingMode;
 #[cfg(feature = "blk")]
@@ -38,13 +39,17 @@ use devices::virtio::block::{DiskFormat, SyncMode};
 use devices::virtio::fs::virtual_entry::{VirtualDirEntry, VirtualEntry, VirtualEntryContent};
 #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
 pub use devices::virtio::fs::{CachePolicy, PermissionSemantics};
+#[cfg(feature = "gpu")]
+use devices::virtio::gpu::GpuBackendConfig;
+#[cfg(all(feature = "gpu", target_os = "linux"))]
+use devices::virtio::gpu::GpuError;
 use devices::virtio::{PortDescription, VirtioDevice, VirtioShmRegion, VmmExitObserver, port_io};
 #[cfg(feature = "input")]
 use krun_input;
 use polly::event_manager::{EventManager, Subscriber};
 use vm_memory::GuestMemoryMmap;
-#[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
-use vm_memory::{Address, GuestMemoryBackend};
+#[cfg(any(feature = "gpu", not(any(feature = "tee", feature = "aws-nitro"))))]
+use vm_memory::GuestRegionMmap;
 
 use super::error::VmmError;
 use super::export_bitflags;
@@ -81,8 +86,6 @@ pub struct DeviceRequirements {
 pub struct AttachContext<'a> {
     vmm: &'a mut Vmm,
     event_manager: &'a mut EventManager,
-    #[allow(dead_code)]
-    shm_manager: &'a ShmManager,
     intc: IrqChip,
     device_index: usize,
     register_fn:
@@ -95,7 +98,6 @@ impl<'a> AttachContext<'a> {
     pub(crate) fn new_mmio(
         vmm: &'a mut Vmm,
         event_manager: &'a mut EventManager,
-        shm_manager: &'a ShmManager,
         intc: IrqChip,
         device_index: usize,
         #[cfg(target_os = "macos")] map_sender: Option<
@@ -105,7 +107,6 @@ impl<'a> AttachContext<'a> {
         Self {
             vmm,
             event_manager,
-            shm_manager,
             intc,
             device_index,
             register_fn: Box::new(|vmm, intc, device| {
@@ -125,14 +126,12 @@ impl<'a> AttachContext<'a> {
     pub(crate) fn new_pci(
         vmm: &'a mut Vmm,
         event_manager: &'a mut EventManager,
-        shm_manager: &'a ShmManager,
         intc: IrqChip,
         device_index: usize,
     ) -> Self {
         Self {
             vmm,
             event_manager,
-            shm_manager,
             intc,
             device_index,
             register_fn: Box::new(|vmm, intc, device| {
@@ -181,37 +180,30 @@ impl<'a> AttachContext<'a> {
 
     /// The resolved SHM region for the current device index, if one was
     /// allocated based on [`DeviceRequirements::shm_size`].
+    /// Use [`Self::shm_mapping`] to retain the backing in a worker.
     #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
     pub fn resolved_shm_region(&self) -> Option<ResolvedShmRegion> {
-        self.shm_manager.fs_region(self.device_index).map(|r| {
-            let host_addr = self
-                .vmm
-                .guest_memory
-                .get_host_address(r.guest_addr)
-                .expect("shm region host address");
-            ResolvedShmRegion {
-                host_addr: host_addr as u64,
-                guest_addr: r.guest_addr.raw_value(),
-                size: r.size,
-            }
-        })
+        self.shm_mapping().map(|region| region.as_ref().into())
+    }
+
+    /// The backing for this device's SHM window. A worker can retain a clone
+    /// for as long as it uses the host address.
+    #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+    pub fn shm_mapping(&self) -> Option<&Arc<GuestRegionMmap>> {
+        self.vmm.shm_manager.fs_region(self.device_index)
     }
 
     /// The resolved GPU SHM region, if GPU is enabled and a region was allocated.
+    /// Use [`Self::gpu_shm_mapping`] to retain the backing in a worker.
     #[cfg(feature = "gpu")]
     pub fn resolved_gpu_shm_region(&self) -> Option<ResolvedShmRegion> {
-        self.shm_manager.gpu_region().map(|r| {
-            let host_addr = self
-                .vmm
-                .guest_memory
-                .get_host_address(r.guest_addr)
-                .expect("gpu shm region host address");
-            ResolvedShmRegion {
-                host_addr: host_addr as u64,
-                guest_addr: r.guest_addr.raw_value(),
-                size: r.size,
-            }
-        })
+        self.gpu_shm_mapping().map(|region| region.as_ref().into())
+    }
+
+    /// The backing for the GPU SHM window.
+    #[cfg(feature = "gpu")]
+    pub fn gpu_shm_mapping(&self) -> Option<&Arc<GuestRegionMmap>> {
+        self.vmm.shm_manager.gpu_region()
     }
 
     /// The index of the current device within its device manager.
@@ -269,8 +261,8 @@ impl<'a> AttachContext<'a> {
 
 /// A resolved shared memory region with both host and guest addresses.
 ///
-/// Returned by [`AttachContext::resolved_shm_region`] after guest memory has been
-/// created and the SHM region mapped.
+/// The VMM owns the backing mapping. This value contains only the address and
+/// size information for the window.
 pub struct ResolvedShmRegion {
     /// Host virtual address of the start of the SHM region.
     pub host_addr: u64,
@@ -278,6 +270,18 @@ pub struct ResolvedShmRegion {
     pub guest_addr: u64,
     /// Size of the SHM region in bytes.
     pub size: usize,
+}
+
+#[cfg(any(feature = "gpu", not(any(feature = "tee", feature = "aws-nitro"))))]
+impl From<&GuestRegionMmap> for ResolvedShmRegion {
+    fn from(region: &GuestRegionMmap) -> Self {
+        let region = VirtioShmRegion::from(region);
+        Self {
+            host_addr: region.host_addr,
+            guest_addr: region.guest_addr,
+            size: region.size,
+        }
+    }
 }
 
 impl From<ResolvedShmRegion> for VirtioShmRegion {
@@ -316,7 +320,7 @@ pub trait AttachDevice<'a>: Send + 'a {
 }
 
 mod sealed {
-    use super::{DeviceRequirements, EventManager, IrqChip, ShmManager, Vmm, VmmError};
+    use super::{DeviceRequirements, EventManager, IrqChip, Vmm, VmmError};
 
     pub trait Sealed {
         /// Collect requirements from all devices (called before guest memory creation).
@@ -332,7 +336,6 @@ mod sealed {
             self: Box<Self>,
             vmm: &mut Vmm,
             event_manager: &mut EventManager,
-            shm_manager: &ShmManager,
             intc: IrqChip,
             #[cfg(target_os = "macos")] map_sender: Option<
                 crossbeam_channel::Sender<utils::worker_message::WorkerMessage>,
@@ -413,7 +416,6 @@ impl sealed::Sealed for MmioDeviceManager<'_> {
         self: Box<Self>,
         vmm: &mut Vmm,
         event_manager: &mut EventManager,
-        shm_manager: &ShmManager,
         intc: IrqChip,
         #[cfg(target_os = "macos")] map_sender: Option<
             crossbeam_channel::Sender<utils::worker_message::WorkerMessage>,
@@ -423,7 +425,6 @@ impl sealed::Sealed for MmioDeviceManager<'_> {
             let mut ctx = AttachContext::new_mmio(
                 vmm,
                 event_manager,
-                shm_manager,
                 intc.clone(),
                 i,
                 #[cfg(target_os = "macos")]
@@ -506,15 +507,13 @@ impl sealed::Sealed for PciDeviceManager<'_> {
         self: Box<Self>,
         vmm: &mut Vmm,
         event_manager: &mut EventManager,
-        shm_manager: &ShmManager,
         intc: IrqChip,
         #[cfg(target_os = "macos")] _map_sender: Option<
             crossbeam_channel::Sender<utils::worker_message::WorkerMessage>,
         >,
     ) -> Result<(), VmmError> {
         for (index, device) in self.devices.into_iter().enumerate() {
-            let mut ctx =
-                AttachContext::new_pci(vmm, event_manager, shm_manager, intc.clone(), index);
+            let mut ctx = AttachContext::new_pci(vmm, event_manager, intc.clone(), index);
             device.attach(&mut ctx)?;
         }
         Ok(())
@@ -822,8 +821,8 @@ impl<'a> AttachDevice<'a> for FsDevice<'a> {
             }
             // Set up SHM region if allocated
             #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
-            if let Some(region) = ctx.resolved_shm_region() {
-                fs.set_shm_region(region.into());
+            if let Some(region) = ctx.shm_mapping() {
+                fs.set_shm_mapping(Arc::clone(region));
             }
         }
 
@@ -2092,23 +2091,32 @@ impl DisplayBackend {
 export_bitflags! {
     #[cfg(feature = "gpu")]
     bitflags::bitflags! {
+        /// Guest capsets for a virtio GPU.
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        pub struct VirglRendererFlags: u32 {
-            const USE_EGL            = 0x001;
-            const THREAD_SYNC        = 0x002;
-            const USE_SURFACELESS    = 0x008;
-            const VENUS              = 0x040;
-            const NO_VIRGL           = 0x080;
-            const USE_ASYNC_FENCE_CB = 0x100;
-            const RENDER_SERVER      = 0x200;
+        pub struct GpuCapset: u64 {
+            /// Legacy VirGL capset for OpenGL acceleration (virglrenderer).
+            const LEGACY_VIRGL       = 0x002;
+            /// VirGL2 for OpenGL acceleration (virglrenderer).
+            const VIRGL2             = 0x004;
+            /// Both `LEGACY_VIRGL` and `VIRGL2` (virglrenderer).
+            const VIRGL              = 0x006;
+            /// Gfxstream Vulkan acceleration.
+            const GFXSTREAM_VULKAN   = 0x008;
+            /// Venus for Vulkan acceleration (virglrenderer). Enables the render server.
+            const VENUS              = 0x010;
+            /// Cross-domain resource sharing and configured host channels.
+            const CROSS_DOMAIN       = 0x020;
+            /// DRM native contexts (virglrenderer).
+            const DRM                = 0x040;
+            const GFXSTREAM_GLES     = 0x100;
         }
     }
 }
 
-/// A virtio GPU device with virgl 3D acceleration.
+/// A virtio GPU device.
 #[cfg(feature = "gpu")]
 pub struct GpuDevice {
-    virgl_flags: u32,
+    backend_config: GpuBackendConfig,
     backend: DisplayBackend,
     shm_size: usize,
 }
@@ -2118,17 +2126,113 @@ pub struct GpuDevice {
 impl GpuDevice {
     const DEFAULT_SHM_SIZE: usize = 1 << 33;
 
-    pub fn new(virgl_flags: VirglRendererFlags, backend: DisplayBackend) -> Self {
-        Self {
-            virgl_flags: virgl_flags.bits(),
-            backend,
-            shm_size: Self::DEFAULT_SHM_SIZE,
+    /// Create a GPU device with the requested guest capsets and a no-op display backend.
+    ///
+    /// An empty mask selects Rutabaga's CPU-backed 2D backend.
+    /// `CROSS_DOMAIN` can be used alone or with either renderer.
+    /// Unknown bits or capsets from both renderers return `InvalidParam`.
+    /// Virglrenderer capsets require `gpu-virglrenderer`. Gfxstream capsets require
+    /// `gpu-gfxstream`. Requesting a renderer missing from the build returns `FeatureDisabled`.
+    pub fn new(capsets: GpuCapset) -> Result<Self, VmmError> {
+        let virglrenderer = GpuCapset::VIRGL | GpuCapset::VENUS | GpuCapset::DRM;
+        let gfxstream = GpuCapset::GFXSTREAM_VULKAN | GpuCapset::GFXSTREAM_GLES;
+        let has_virglrenderer = capsets.intersects(virglrenderer);
+        let has_gfxstream = capsets.intersects(gfxstream);
+        if !GpuCapset::all().contains(capsets) || (has_gfxstream && has_virglrenderer) {
+            return Err(VmmError::InvalidParam());
         }
+        if (has_virglrenderer && !cfg!(feature = "gpu-virglrenderer"))
+            || (has_gfxstream && !cfg!(feature = "gpu-gfxstream"))
+        {
+            return Err(VmmError::FeatureDisabled());
+        }
+
+        Ok(Self {
+            backend_config: GpuBackendConfig::new(capsets.bits()),
+            backend: DisplayBackend::new_noop(),
+            shm_size: Self::DEFAULT_SHM_SIZE,
+        })
+    }
+
+    /// Replace the display backend and its scanouts.
+    pub fn set_display_backend(&mut self, backend: DisplayBackend) {
+        self.backend = backend;
+    }
+
+    /// Use EGL for the host renderer. Defaults to off.
+    pub fn use_egl(mut self, enable: bool) -> Self {
+        self.backend_config.set_use_egl(enable);
+        self
+    }
+
+    /// Use GLES for virglrenderer's host context.
+    /// For gfxstream, the GLES capset controls GLES support.
+    pub fn use_gles(mut self, enable: bool) -> Self {
+        self.backend_config.set_use_gles(enable);
+        self
+    }
+
+    pub fn use_surfaceless(mut self, enable: bool) -> Self {
+        self.backend_config.set_use_surfaceless(enable);
+        self
+    }
+
+    /// Use the virglrenderer render server. Venus always enables it.
+    pub fn render_server(mut self, enable: bool) -> Self {
+        self.backend_config.set_render_server(enable);
+        self
+    }
+
+    /// Take ownership of a virglrenderer server descriptor and enable the server.
+    /// Pass `None` to clear the descriptor.
+    #[cfg(not(target_os = "windows"))]
+    pub fn set_render_server_fd(&mut self, fd: Option<OwnedFd>) {
+        self.backend_config.set_render_server_fd(fd);
     }
 
     pub fn shm_size(mut self, size: usize) -> Self {
         self.shm_size = size;
         self
+    }
+
+    // TODO: Replace &str with &Path in both path setters in a follow-up ffier upgrade PR.
+    /// Set or clear one host socket path. Setting a path requires `CROSS_DOMAIN`.
+    /// Pass `None` (`KRUN_STR(NULL)` in C) to clear the path.
+    #[cfg(target_os = "linux")]
+    pub fn set_cross_domain_channel_path(
+        &mut self,
+        channel: CrossDomainChannel,
+        path: Option<&str>,
+    ) -> Result<(), VmmError> {
+        self.backend_config
+            .set_cross_domain_channel_path(channel, path.map(PathBuf::from))
+            .map_err(|_| VmmError::InvalidParam())
+    }
+
+    /// Discover one Wayland, X11, or PipeWire socket from the host environment.
+    /// Setting a path requires `CROSS_DOMAIN`.
+    #[cfg(target_os = "linux")]
+    pub fn set_cross_domain_channel_from_env(
+        &mut self,
+        channel: CrossDomainChannel,
+    ) -> Result<(), VmmError> {
+        self.backend_config
+            .set_cross_domain_channel_from_env(channel)
+            .map_err(|error| match error {
+                GpuError::CrossDomainPathUnavailable => {
+                    VmmError::MissingConfig(format!("{channel:?} host socket path"))
+                }
+                _ => VmmError::InvalidParam(),
+            })
+    }
+
+    /// Set or clear the DRM render node for virglrenderer EGL.
+    /// Setting a path requires a capset mask without `CROSS_DOMAIN`.
+    #[cfg(target_os = "linux")]
+    pub fn set_drm_render_node(&mut self, path: Option<&str>) -> Result<(), VmmError> {
+        self.backend_config
+            .set_drm_render_node(path.map(PathBuf::from))
+            .map_err(|_| VmmError::InvalidParam())
     }
 }
 
@@ -2148,7 +2252,7 @@ impl<'a> AttachDevice<'a> for GpuDevice {
         let displays: Box<[DisplayInfo]> = self.backend.displays.into_boxed_slice();
 
         let gpu = devices::virtio::Gpu::new(
-            self.virgl_flags,
+            self.backend_config,
             displays,
             self.backend.inner,
             #[cfg(target_os = "macos")]
@@ -2158,8 +2262,8 @@ impl<'a> AttachDevice<'a> for GpuDevice {
 
         let inner = Arc::new(Mutex::new(gpu));
 
-        if let Some(region) = ctx.resolved_gpu_shm_region() {
-            inner.lock().unwrap().set_shm_region(region.into());
+        if let Some(region) = ctx.gpu_shm_mapping() {
+            inner.lock().unwrap().set_shm_mapping(Arc::clone(region));
         }
 
         ctx.register(inner)
