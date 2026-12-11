@@ -50,6 +50,12 @@ struct InodeData {
     dev: u64,
     mnt_id: u64,
     refcount: AtomicU64,
+    // Set when the inode's last hard link was removed. The cached O_PATH fd
+    // is released as soon as no open handles remain, instead of waiting for
+    // the guest's FUSE_FORGET — the kernel may keep the stale dentry cached
+    // indefinitely and never send FORGET for it, leaking one fd per unlinked
+    // inode. See `evict_if_unlinked`.
+    unlinked: AtomicBool,
 }
 
 struct HandleData {
@@ -700,6 +706,20 @@ impl PassthroughFs {
             // We don't need to close the file here because that will happen automatically when
             // the last `Arc` is dropped.
             e.remove();
+
+            // If this inode was unlinked while the handle was open and this was
+            // its last handle, drop the inode entry now instead of waiting for
+            // the guest's FORGET (see `evict_if_unlinked`).
+            let was_unlinked = self
+                .inodes
+                .read()
+                .unwrap()
+                .get(&inode)
+                .is_some_and(|d| d.unlinked.load(Ordering::Acquire));
+            if was_unlinked && handles.values().filter(|h| h.inode == inode).count() == 0 {
+                self.inodes.write().unwrap().remove(&inode);
+            }
+
             return Ok(());
         }
 
@@ -720,6 +740,51 @@ impl PassthroughFs {
         Ok((st, self.cfg.attr_timeout))
     }
 
+    /// Evict an inode's entry from the map when its last reference was just
+    /// removed and no open file handles remain, instead of waiting for the
+    /// guest's `FUSE_FORGET`.
+    ///
+    /// The guest may keep the stale dentry cached indefinitely — the kernel
+    /// does not always send `FORGET` for unlinked inodes — which would
+    /// otherwise leak one `O_PATH` fd per unlinked inode until the mount is
+    /// torn down. Evicting is safe because:
+    ///   - every operation on the stale nodeid of an unlinked file now answers
+    ///     `ENOENT`, which is the correct answer for an unlinked file;
+    ///   - `forget_one` tolerates unknown inodes, so a late `FORGET` is a no-op;
+    ///   - the inode allocator never reuses inode numbers, so a stale nodeid
+    ///     can never alias a different file;
+    ///   - open handles hold their own `File` and an `Arc` to the `InodeData`,
+    ///     so in-flight I/O is unaffected by removing the map entry.
+    ///
+    /// If open handles remain, the inode is only marked as unlinked; the entry
+    /// is removed when the last handle is released (see `do_release`).
+    fn evict_if_unlinked(&self, ino: libc::ino64_t, dev: libc::dev_t, mnt_id: u64) {
+        let data = self
+            .inodes
+            .read()
+            .unwrap()
+            .get_alt(&InodeAltKey { ino, dev, mnt_id })
+            .cloned();
+        let Some(data) = data else {
+            return;
+        };
+
+        // Hold the handle map across the decision so no open or release can
+        // interleave with it: either a handle exists (mark the inode for
+        // eviction at its release) or none does (evict now). The nesting is
+        // handles-then-inodes, the same order `do_release` uses, and nothing
+        // ever nests inodes-then-handles, so no deadlock cycle is possible.
+        let handles = self.handles.read().unwrap();
+        let open_handles = handles.values().filter(|h| h.inode == data.inode).count();
+        if open_handles == 0 {
+            // Dropping the map entry closes the cached O_PATH fd once no other
+            // `Arc` clone is in flight.
+            self.inodes.write().unwrap().remove(&data.inode);
+        } else {
+            data.unlinked.store(true, Ordering::Release);
+        }
+    }
+
     fn do_unlink(&self, parent: Inode, name: &CStr, flags: libc::c_int) -> io::Result<()> {
         let data = self
             .inodes
@@ -729,13 +794,41 @@ impl PassthroughFs {
             .cloned()
             .ok_or_else(ebadf)?;
 
+        // Stat the target before unlinking it so we can tell whether this
+        // removes its last reference. Opening with O_PATH just for the stat
+        // mirrors `lookup`; a failure here is not fatal — the unlink below
+        // decides success or failure, and we simply skip eviction.
+        let child_fd = unsafe {
+            libc::openat(
+                data.file.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        let st = if child_fd >= 0 {
+            let f = unsafe { File::from_raw_fd(child_fd) };
+            statx(&f).ok()
+        } else {
+            None
+        };
+
         // Safe because this doesn't modify any memory and we check the return value.
         let res = unsafe { libc::unlinkat(data.file.as_raw_fd(), name.as_ptr(), flags) };
-        if res == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
+        if res != 0 {
+            return Err(io::Error::last_os_error());
         }
+
+        // If this removed the inode's last reference, release its cached fd now
+        // instead of waiting for the guest's FORGET (see `evict_if_unlinked`).
+        // Directories are always destroyed by rmdir (they cannot be hard-linked);
+        // files only when this was their last link.
+        if let Some((st, mnt_id)) = st
+            && (flags & libc::AT_REMOVEDIR != 0 || st.st_nlink == 1)
+        {
+            self.evict_if_unlinked(st.st_ino, st.st_dev, mnt_id);
+        }
+
+        Ok(())
     }
 
     fn report_owner(&self, mut st: libc::stat64) -> libc::stat64 {
@@ -868,6 +961,7 @@ impl FileSystem for PassthroughFs {
                 dev: st.st_dev,
                 mnt_id,
                 refcount: AtomicU64::new(2),
+                unlinked: AtomicBool::new(false),
             }),
         );
 
@@ -975,6 +1069,7 @@ impl FileSystem for PassthroughFs {
                     dev: st.st_dev,
                     mnt_id,
                     refcount: AtomicU64::new(1),
+                    unlinked: AtomicBool::new(false),
                 }),
             );
 
@@ -1441,6 +1536,25 @@ impl FileSystem for PassthroughFs {
             .cloned()
             .ok_or_else(ebadf)?;
 
+        // Stat the rename target before renaming: a rename over an existing
+        // name unlinks it, and an unlinked inode whose cached fd is not
+        // released would leak until the guest's FORGET (see
+        // `evict_if_unlinked`). The stat is best-effort: if it fails there is
+        // nothing to evict, or the rename fails below anyway.
+        let target_fd = unsafe {
+            libc::openat(
+                new_inode.file.as_raw_fd(),
+                newname.as_ptr(),
+                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        let target_st = if target_fd >= 0 {
+            let f = unsafe { File::from_raw_fd(target_fd) };
+            statx(&f).ok()
+        } else {
+            None
+        };
+
         // Safe because this doesn't modify any memory and we check the return value.
         // TODO: Switch to libc::renameat2 once https://github.com/rust-lang/libc/pull/1508 lands
         // and we have glibc 2.28.
@@ -1454,11 +1568,23 @@ impl FileSystem for PassthroughFs {
                 flags,
             )
         };
-        if res == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
+        if res != 0 {
+            return Err(io::Error::last_os_error());
         }
+
+        // The rename succeeded. If there was a target, it was unlinked (with
+        // RENAME_NOREPLACE a successful rename means there was no target at
+        // all, so target_st is None): release its cached fd if that was its
+        // last reference. Directories cannot be hard-linked, so a replaced
+        // directory target is always destroyed; files only when this was their
+        // last link.
+        if let Some((st, mnt_id)) = target_st
+            && (st.st_mode & libc::S_IFMT == libc::S_IFDIR || st.st_nlink == 1)
+        {
+            self.evict_if_unlinked(st.st_ino, st.st_dev, mnt_id);
+        }
+
+        Ok(())
     }
 
     fn mknod(
